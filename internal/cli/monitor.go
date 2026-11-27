@@ -63,7 +63,7 @@ Velero backup/restore/volume transfer progress, errors and throughput.
   aksmig monitor --target-context aks-prod -n shop --output json --events-file events.ndjson`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			s, err := newSession(cmd, o, nil)
+			s, err := newSession(Logger(cmd), cmd.OutOrStdout(), o, nil)
 			if err != nil {
 				return err
 			}

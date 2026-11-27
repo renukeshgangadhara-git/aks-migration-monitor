@@ -1,30 +1,37 @@
-// Package server serves the read-only live migration dashboard.
+// Package server serves the live migration dashboard.
 //
 // Security properties:
-//   - read-only: only GET/HEAD; there is no endpoint that changes anything,
-//     locally or on a cluster;
+//   - read-only toward clusters: no endpoint can change anything on a
+//     cluster. The only POST endpoints control the local session (start,
+//     stop, run the read-only safety check) and exist only in setup mode;
 //   - one-time token: the URL printed at startup carries a random token that
 //     is exchanged for an HttpOnly, SameSite=Strict cookie and removed from
 //     the address bar; API clients may use "Authorization: Bearer <token>";
+//   - CSRF-safe: POSTs require a custom header (forcing a CORS preflight
+//     that is never granted), a JSON body and a same-origin Origin header;
 //   - DNS-rebinding protection: the Host header must be an allowed host;
 //   - strict Content-Security-Policy, self-hosted assets, no external
 //     requests of any kind (works air-gapped, leaks nothing);
-//   - bounded resources: capped SSE clients and per-client buffers.
+//   - bounded resources: capped SSE clients, per-client buffers, body size.
 package server
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"embed"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"aksmig/pkg/safety"
@@ -34,7 +41,11 @@ import (
 //go:embed assets
 var assets embed.FS
 
-const cookieName = "aksmig_session"
+const (
+	cookieName    = "aksmig_session"
+	requestHeader = "X-Aksmig-Request"
+	maxBody       = 64 << 10
+)
 
 // ClusterInfo describes a monitored cluster for the dashboard header.
 type ClusterInfo struct {
@@ -56,12 +67,52 @@ type Info struct {
 	Demo       bool          `json:"demo,omitempty"`
 }
 
-// Source provides live state to the dashboard.
+// Source provides live state of a running monitoring session.
 type Source interface {
 	Info() Info
 	Summary() []watch.NamespaceSummary
 	Statuses() map[string][]watch.Status
+	Incidents() []watch.Incident
 	Footprints() map[string]safety.Footprint
+}
+
+// KubeContext is a kubeconfig context offered on the setup screen. It never
+// carries credentials.
+type KubeContext struct {
+	Name    string `json:"name"`
+	Cluster string `json:"cluster"`
+	Server  string `json:"server"`
+	Current bool   `json:"current"`
+}
+
+// SessionRequest is what the setup screen submits.
+type SessionRequest struct {
+	SourceContext   string   `json:"sourceContext"`
+	TargetContext   string   `json:"targetContext"`
+	Namespaces      []string `json:"namespaces"`
+	VeleroNamespace string   `json:"veleroNamespace"`
+}
+
+// CheckRow is one line of the safety check.
+type CheckRow struct {
+	Cluster        string   `json:"cluster"`
+	Context        string   `json:"context"`
+	Namespace      string   `json:"namespace"`
+	Missing        []string `json:"missing,omitempty"`
+	Writes         []string `json:"writes,omitempty"`
+	CanReadSecrets bool     `json:"canReadSecrets"`
+	Incomplete     bool     `json:"incomplete,omitempty"`
+}
+
+// Setup lets the dashboard configure and control monitoring sessions.
+// Implementations must only perform read-only cluster calls.
+type Setup interface {
+	Contexts() ([]KubeContext, error)
+	Namespaces(ctx context.Context, kubeContext string) ([]string, error)
+	Check(ctx context.Context, req SessionRequest) ([]CheckRow, error)
+	// Start validates (including the safety check) and starts a session.
+	Start(ctx context.Context, req SessionRequest) ([]CheckRow, error)
+	Stop() error
 }
 
 // Config tunes the server.
@@ -84,10 +135,13 @@ type Config struct {
 type Server struct {
 	cfg   Config
 	hub   *Hub
-	src   Source
+	setup Setup
 	log   *slog.Logger
 	hosts map[string]bool
 	mux   *http.ServeMux
+
+	mu  sync.RWMutex
+	src Source
 }
 
 // NewToken returns a random 256-bit hex token.
@@ -99,10 +153,14 @@ func NewToken() (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-// New builds the dashboard server.
-func New(cfg Config, hub *Hub, src Source, log *slog.Logger) (*Server, error) {
+// New builds the dashboard server. src may be nil when setup is provided
+// (the dashboard then starts on the setup screen).
+func New(cfg Config, hub *Hub, src Source, setup Setup, log *slog.Logger) (*Server, error) {
 	if len(cfg.Token) < 32 {
 		return nil, fmt.Errorf("dashboard token is too short")
+	}
+	if src == nil && setup == nil {
+		return nil, fmt.Errorf("server needs a session source or a setup controller")
 	}
 	if cfg.MaxClients <= 0 {
 		cfg.MaxClients = 20
@@ -116,7 +174,7 @@ func New(cfg Config, hub *Hub, src Source, log *slog.Logger) (*Server, error) {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	s := &Server{cfg: cfg, hub: hub, src: src, log: log, hosts: map[string]bool{
+	s := &Server{cfg: cfg, hub: hub, src: src, setup: setup, log: log, hosts: map[string]bool{
 		"localhost": true, "127.0.0.1": true, "::1": true,
 	}}
 	for _, h := range cfg.AllowedHosts {
@@ -132,13 +190,37 @@ func New(cfg Config, hub *Hub, src Source, log *slog.Logger) (*Server, error) {
 	mux.HandleFunc("GET /{$}", s.index)
 	mux.Handle("GET /app.js", s.auth(files))
 	mux.Handle("GET /app.css", s.auth(files))
-	mux.Handle("GET /api/info", s.auth(http.HandlerFunc(s.info)))
-	mux.Handle("GET /api/summary", s.auth(http.HandlerFunc(s.summary)))
-	mux.Handle("GET /api/statuses", s.auth(http.HandlerFunc(s.statuses)))
+	mux.Handle("GET /api/state", s.auth(http.HandlerFunc(s.state)))
+	mux.Handle("GET /api/info", s.auth(s.running(s.info)))
+	mux.Handle("GET /api/summary", s.auth(s.running(s.summary)))
+	mux.Handle("GET /api/statuses", s.auth(s.running(s.statuses)))
+	mux.Handle("GET /api/incidents", s.auth(s.running(s.incidents)))
 	mux.Handle("GET /api/events", s.auth(http.HandlerFunc(s.recent)))
-	mux.Handle("GET /api/stream", s.auth(http.HandlerFunc(s.stream)))
+	mux.Handle("GET /api/stream", s.auth(s.running(s.stream)))
+	if setup != nil {
+		mux.Handle("GET /api/setup/contexts", s.auth(http.HandlerFunc(s.setupContexts)))
+		mux.Handle("GET /api/setup/namespaces", s.auth(http.HandlerFunc(s.setupNamespaces)))
+		mux.Handle("POST /api/setup/check", s.auth(s.post(s.setupCheck)))
+		mux.Handle("POST /api/session/start", s.auth(s.post(s.sessionStart)))
+		mux.Handle("POST /api/session/stop", s.auth(s.post(s.sessionStop)))
+	}
 	s.mux = mux
 	return s, nil
+}
+
+// SetSource switches the dashboard to a running session (nil = setup screen).
+// The event history is cleared so a new session starts clean.
+func (s *Server) SetSource(src Source) {
+	s.mu.Lock()
+	s.src = src
+	s.mu.Unlock()
+	s.hub.Reset()
+}
+
+func (s *Server) source() Source {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.src
 }
 
 // Handler returns the hardened handler chain.
@@ -157,7 +239,15 @@ func (s *Server) Handler() http.Handler {
 			http.Error(w, "host not allowed", http.StatusMisdirectedRequest)
 			return
 		}
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		switch r.Method {
+		case http.MethodGet, http.MethodHead:
+		case http.MethodPost:
+			if s.setup == nil || !strings.HasPrefix(r.URL.Path, "/api/setup/") && !strings.HasPrefix(r.URL.Path, "/api/session/") {
+				w.Header().Set("Allow", "GET, HEAD")
+				http.Error(w, "the aksmig dashboard is read-only", http.StatusMethodNotAllowed)
+				return
+			}
+		default:
 			w.Header().Set("Allow", "GET, HEAD")
 			http.Error(w, "the aksmig dashboard is read-only", http.StatusMethodNotAllowed)
 			return
@@ -199,6 +289,42 @@ func (s *Server) auth(next http.Handler) http.Handler {
 	})
 }
 
+// running rejects session endpoints while the setup screen is active.
+func (s *Server) running(h func(http.ResponseWriter, *http.Request, Source)) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		src := s.source()
+		if src == nil {
+			w.WriteHeader(http.StatusConflict)
+			writeJSON(w, map[string]string{"phase": "setup", "error": "no monitoring session is running"})
+			return
+		}
+		h(w, r, src)
+	})
+}
+
+// post enforces CSRF protections on the local session-control endpoints.
+func (s *Server) post(h func(http.ResponseWriter, *http.Request)) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(requestHeader) != "1" {
+			http.Error(w, "missing "+requestHeader+" header", http.StatusForbidden)
+			return
+		}
+		if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+			http.Error(w, "content type must be application/json", http.StatusUnsupportedMediaType)
+			return
+		}
+		if o := r.Header.Get("Origin"); o != "" {
+			u, err := url.Parse(o)
+			if err != nil || !strings.EqualFold(u.Host, r.Host) {
+				http.Error(w, "cross-origin request refused", http.StatusForbidden)
+				return
+			}
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxBody)
+		h(w, r)
+	})
+}
+
 // index exchanges ?token= for a cookie (then redirects to drop it from the
 // URL and history) or serves the app to an authenticated browser.
 func (s *Server) index(w http.ResponseWriter, r *http.Request) {
@@ -234,7 +360,25 @@ func writeJSON(w http.ResponseWriter, v any) {
 	_ = enc.Encode(v)
 }
 
-func (s *Server) info(w http.ResponseWriter, _ *http.Request) { writeJSON(w, s.src.Info()) }
+func writeError(w http.ResponseWriter, code int, err error, extra map[string]any) {
+	body := map[string]any{"error": err.Error()}
+	for k, v := range extra {
+		body[k] = v
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(body)
+}
+
+func (s *Server) state(w http.ResponseWriter, _ *http.Request) {
+	phase := "running"
+	if s.source() == nil {
+		phase = "setup"
+	}
+	writeJSON(w, map[string]any{"phase": phase, "setup": s.setup != nil})
+}
+
+func (s *Server) info(w http.ResponseWriter, _ *http.Request, src Source) { writeJSON(w, src.Info()) }
 
 type summaryPayload struct {
 	Time       time.Time                   `json:"time"`
@@ -243,14 +387,16 @@ type summaryPayload struct {
 	Clients    int                         `json:"clients"`
 }
 
-func (s *Server) summaryPayload() summaryPayload {
-	return summaryPayload{Time: time.Now().UTC(), Namespaces: s.src.Summary(), Footprints: s.src.Footprints(), Clients: s.hub.Subscribers()}
+func (s *Server) summaryPayload(src Source) summaryPayload {
+	return summaryPayload{Time: time.Now().UTC(), Namespaces: src.Summary(), Footprints: src.Footprints(), Clients: s.hub.Subscribers()}
 }
 
-func (s *Server) summary(w http.ResponseWriter, _ *http.Request) { writeJSON(w, s.summaryPayload()) }
+func (s *Server) summary(w http.ResponseWriter, _ *http.Request, src Source) {
+	writeJSON(w, s.summaryPayload(src))
+}
 
-func (s *Server) statuses(w http.ResponseWriter, r *http.Request) {
-	all := s.src.Statuses()
+func (s *Server) statuses(w http.ResponseWriter, r *http.Request, src Source) {
+	all := src.Statuses()
 	q := r.URL.Query()
 	cluster, ns, minSev := q.Get("cluster"), q.Get("namespace"), q.Get("severity")
 	out := map[string][]watch.Status{}
@@ -273,6 +419,10 @@ func (s *Server) statuses(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, out)
 }
 
+func (s *Server) incidents(w http.ResponseWriter, _ *http.Request, src Source) {
+	writeJSON(w, src.Incidents())
+}
+
 func (s *Server) recent(w http.ResponseWriter, r *http.Request) {
 	n, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	if n <= 0 || n > 1000 {
@@ -281,10 +431,89 @@ func (s *Server) recent(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, s.hub.Recent(n))
 }
 
+// ---- setup endpoints (local session control; read-only toward clusters) ----
+
+func (s *Server) setupContexts(w http.ResponseWriter, _ *http.Request) {
+	ctxs, err := s.setup.Contexts()
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err, nil)
+		return
+	}
+	writeJSON(w, ctxs)
+}
+
+func (s *Server) setupNamespaces(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	defer cancel()
+	ns, err := s.setup.Namespaces(ctx, r.URL.Query().Get("context"))
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err, nil)
+		return
+	}
+	writeJSON(w, ns)
+}
+
+func decodeRequest(r *http.Request) (SessionRequest, error) {
+	var req SessionRequest
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		return req, fmt.Errorf("invalid request: %w", err)
+	}
+	return req, nil
+}
+
+func (s *Server) setupCheck(w http.ResponseWriter, r *http.Request) {
+	req, err := decodeRequest(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err, nil)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+	defer cancel()
+	rows, err := s.setup.Check(ctx, req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err, map[string]any{"rows": rows})
+		return
+	}
+	writeJSON(w, map[string]any{"rows": rows})
+}
+
+func (s *Server) sessionStart(w http.ResponseWriter, r *http.Request) {
+	req, err := decodeRequest(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err, nil)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+	defer cancel()
+	rows, err := s.setup.Start(ctx, req)
+	if err != nil {
+		code := http.StatusBadRequest
+		if errors.Is(err, ErrSessionRunning) {
+			code = http.StatusConflict
+		}
+		writeError(w, code, err, map[string]any{"rows": rows})
+		return
+	}
+	writeJSON(w, map[string]any{"started": true, "rows": rows})
+}
+
+func (s *Server) sessionStop(w http.ResponseWriter, _ *http.Request) {
+	if err := s.setup.Stop(); err != nil {
+		writeError(w, http.StatusInternalServerError, err, nil)
+		return
+	}
+	writeJSON(w, map[string]any{"stopped": true})
+}
+
+// ErrSessionRunning is returned by Setup.Start when a session is active.
+var ErrSessionRunning = errors.New("a monitoring session is already running; stop it first")
+
 // stream is a Server-Sent Events endpoint: `event: event` for each monitor
 // event (id = sequence, resumable with Last-Event-ID) and `event: summary`
-// whenever the aggregate state changes.
-func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
+// whenever the aggregate state changes. It ends when the session stops.
+func (s *Server) stream(w http.ResponseWriter, r *http.Request, src Source) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
@@ -330,7 +559,10 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 	}
 	lastSummary := ""
 	pushSummary := func() bool {
-		p := s.summaryPayload()
+		if s.source() != src {
+			return false // session stopped or replaced
+		}
+		p := s.summaryPayload(src)
 		key, _ := json.Marshal(struct {
 			N any
 			F any
@@ -354,7 +586,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 			return
 		case e, ok := <-ch:
 			if !ok {
-				// Too slow: the browser reconnects with Last-Event-ID.
+				// Too slow, or the session changed: the browser reconnects.
 				return
 			}
 			if !send("event", e.ID, e) {

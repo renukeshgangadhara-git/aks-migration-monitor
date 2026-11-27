@@ -4,10 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"log/slog"
 	"os"
 	"time"
-
-	"github.com/spf13/cobra"
 
 	"aksmig/internal/buildinfo"
 	"aksmig/pkg/kube"
@@ -38,6 +38,7 @@ func (s *session) close() {
 
 func (s *session) Info() server.Info                 { return s.info }
 func (s *session) Summary() []watch.NamespaceSummary { return s.mon.Summary() }
+func (s *session) Incidents() []watch.Incident       { return s.mon.Incidents() }
 
 func (s *session) Statuses() map[string][]watch.Status {
 	out := map[string][]watch.Status{}
@@ -79,13 +80,13 @@ func validateMonitorOptions(o *monitorOptions) (watch.Severity, error) {
 
 // newSession connects guarded clients (or builds the demo) and wires event
 // output. extra receives every event in addition to the terminal/file writer.
-func newSession(cmd *cobra.Command, o *monitorOptions, extra func(watch.Event)) (*session, error) {
+func newSession(log *slog.Logger, stdout io.Writer, o *monitorOptions, extra func(watch.Event)) (*session, error) {
 	minSev, err := validateMonitorOptions(o)
 	if err != nil {
 		return nil, err
 	}
 	s := &session{}
-	s.out = &eventWriter{w: cmd.OutOrStdout(), json: o.output == "json", min: minSev}
+	s.out = &eventWriter{w: stdout, json: o.output == "json", min: minSev}
 	if o.eventsFile != "" {
 		f, err := os.OpenFile(o.eventsFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 		if err != nil {
@@ -101,8 +102,6 @@ func newSession(cmd *cobra.Command, o *monitorOptions, extra func(watch.Event)) 
 			extra(e)
 		}
 	}
-	log := Logger(cmd)
-
 	if o.demo {
 		targets, driver, info := newDemo()
 		s.mon = watch.New(sink, watch.Options{Logger: log}, targets...)

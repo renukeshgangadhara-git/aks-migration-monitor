@@ -1,7 +1,11 @@
 {
   "name": "aksmig",
   "image": "mcr.microsoft.com/devcontainers/go:1",
-  "postCreateCommand": "go version && go mod download && go build -o bin/aksmig ./cmd/aksmig && echo 'aksmig built: run ./bin/aksmig serve --demo'",
+  "features": {
+    "ghcr.io/devcontainers/features/docker-in-docker:2": {},
+    "ghcr.io/devcontainers/features/kubectl-helm-minikube:1": { "helm": "latest", "minikube": "none" }
+  },
+  "postCreateCommand": "go version && go mod download && go build -o bin/aksmig ./cmd/aksmig && go install sigs.k8s.io/kind@v0.27.0 && echo 'Ready: ./bin/aksmig serve --demo   or   ./hack/kind-env.sh up'",
   "forwardPorts": [8484],
   "portsAttributes": {
     "8484": {

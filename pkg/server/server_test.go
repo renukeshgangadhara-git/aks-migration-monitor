@@ -31,13 +31,142 @@ func (fakeSource) Statuses() map[string][]watch.Status {
 func (fakeSource) Footprints() map[string]safety.Footprint {
 	return map[string]safety.Footprint{"target": {Reads: 6, Watches: 6}}
 }
+func (fakeSource) Incidents() []watch.Incident {
+	return []watch.Incident{{Cluster: "target", Kind: "Pod", Name: "b", Reasons: []string{"CrashLoopBackOff"}, Severity: watch.SeverityError}}
+}
+
+type fakeSetup struct {
+	srv     *Server
+	started *SessionRequest
+	stopped bool
+}
+
+func (f *fakeSetup) Contexts() ([]KubeContext, error) {
+	return []KubeContext{{Name: "kind-src", Current: true}, {Name: "kind-dst"}}, nil
+}
+func (f *fakeSetup) Namespaces(context.Context, string) ([]string, error) {
+	return []string{"default", "shop"}, nil
+}
+func (f *fakeSetup) Check(_ context.Context, req SessionRequest) ([]CheckRow, error) {
+	return []CheckRow{{Cluster: "target", Context: req.TargetContext, Namespace: "shop"}}, nil
+}
+func (f *fakeSetup) Start(_ context.Context, req SessionRequest) ([]CheckRow, error) {
+	if f.started != nil {
+		return nil, ErrSessionRunning
+	}
+	f.started = &req
+	f.srv.SetSource(fakeSource{})
+	return nil, nil
+}
+func (f *fakeSetup) Stop() error {
+	f.stopped = true
+	f.srv.SetSource(nil)
+	return nil
+}
+
+func post(path, body string, mods ...func(*http.Request)) func(*http.Request) {
+	return func(r *http.Request) {
+		bearer(r)
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set(requestHeader, "1")
+		for _, m := range mods {
+			m(r)
+		}
+	}
+}
+
+func doBody(t *testing.T, h http.Handler, method, target, body string, mod func(*http.Request)) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(method, "http://127.0.0.1:8484"+target, strings.NewReader(body))
+	req.Host = "127.0.0.1:8484"
+	if mod != nil {
+		mod(req)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestSetupFlow(t *testing.T) {
+	setup := &fakeSetup{}
+	s, err := New(Config{Token: testToken}, NewHub(10), nil, setup, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setup.srv = s
+	h := s.Handler()
+
+	state := do(t, h, "GET", "/api/state", bearer)
+	if !strings.Contains(state.Body.String(), `"phase":"setup"`) {
+		t.Fatalf("state: %s", state.Body.String())
+	}
+	if rec := do(t, h, "GET", "/api/summary", bearer); rec.Code != http.StatusConflict {
+		t.Errorf("summary during setup: %d, want 409", rec.Code)
+	}
+	if rec := do(t, h, "GET", "/api/setup/contexts", bearer); rec.Code != 200 || !strings.Contains(rec.Body.String(), "kind-dst") {
+		t.Errorf("contexts: %d %s", rec.Code, rec.Body.String())
+	}
+
+	body := `{"sourceContext":"kind-src","targetContext":"kind-dst","namespaces":["shop"],"veleroNamespace":""}`
+	// CSRF protections.
+	if rec := doBody(t, h, "POST", "/api/session/start", body, func(r *http.Request) { bearer(r); r.Header.Set("Content-Type", "application/json") }); rec.Code != http.StatusForbidden {
+		t.Errorf("missing custom header: %d", rec.Code)
+	}
+	if rec := doBody(t, h, "POST", "/api/session/start", body, post("", "", func(r *http.Request) { r.Header.Set("Content-Type", "text/plain") })); rec.Code != http.StatusUnsupportedMediaType {
+		t.Errorf("wrong content type: %d", rec.Code)
+	}
+	if rec := doBody(t, h, "POST", "/api/session/start", body, post("", "", func(r *http.Request) { r.Header.Set("Origin", "https://evil.example") })); rec.Code != http.StatusForbidden {
+		t.Errorf("cross origin: %d", rec.Code)
+	}
+	if rec := doBody(t, h, "POST", "/api/session/start", `{"bogus":1}`, post("", "")); rec.Code != http.StatusBadRequest {
+		t.Errorf("unknown field: %d", rec.Code)
+	}
+	if rec := doBody(t, h, "POST", "/api/session/start", body, func(r *http.Request) {
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set(requestHeader, "1")
+	}); rec.Code != http.StatusUnauthorized {
+		t.Errorf("unauthenticated start: %d", rec.Code)
+	}
+	if rec := doBody(t, h, "POST", "/api/summary", body, post("", "")); rec.Code != http.StatusMethodNotAllowed {
+		t.Errorf("POST outside setup paths: %d", rec.Code)
+	}
+
+	check := doBody(t, h, "POST", "/api/setup/check", body, post("", ""))
+	if check.Code != 200 || !strings.Contains(check.Body.String(), `"namespace":"shop"`) {
+		t.Errorf("check: %d %s", check.Code, check.Body.String())
+	}
+	start := doBody(t, h, "POST", "/api/session/start", body, post("", "", func(r *http.Request) { r.Header.Set("Origin", "http://127.0.0.1:8484") }))
+	if start.Code != 200 || setup.started == nil || setup.started.TargetContext != "kind-dst" {
+		t.Fatalf("start: %d %s", start.Code, start.Body.String())
+	}
+	if rec := do(t, h, "GET", "/api/incidents", bearer); rec.Code != 200 || !strings.Contains(rec.Body.String(), "CrashLoopBackOff") {
+		t.Errorf("incidents while running: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doBody(t, h, "POST", "/api/session/start", body, post("", "")); rec.Code != http.StatusConflict {
+		t.Errorf("second start: %d, want 409", rec.Code)
+	}
+	if rec := doBody(t, h, "POST", "/api/session/stop", `{}`, post("", "")); rec.Code != 200 || !setup.stopped {
+		t.Errorf("stop: %d", rec.Code)
+	}
+	if rec := do(t, h, "GET", "/api/state", bearer); !strings.Contains(rec.Body.String(), `"phase":"setup"`) {
+		t.Errorf("after stop: %s", rec.Body.String())
+	}
+}
+
+func TestNoSetupMeansNoPost(t *testing.T) {
+	s, _ := newTestServer(t)
+	rec := doBody(t, s.Handler(), "POST", "/api/session/start", `{}`, post("", ""))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Errorf("POST without setup controller: %d, want 405", rec.Code)
+	}
+}
 
 const testToken = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 func newTestServer(t *testing.T) (*Server, *Hub) {
 	t.Helper()
 	hub := NewHub(100)
-	s, err := New(Config{Token: testToken, SummaryInterval: 20 * time.Millisecond}, hub, fakeSource{}, nil)
+	s, err := New(Config{Token: testToken, SummaryInterval: 20 * time.Millisecond}, hub, fakeSource{}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -244,7 +373,7 @@ func TestSlowSubscriberIsDropped(t *testing.T) {
 }
 
 func TestTokenTooShort(t *testing.T) {
-	if _, err := New(Config{Token: "short"}, NewHub(1), fakeSource{}, nil); err == nil {
+	if _, err := New(Config{Token: "short"}, NewHub(1), fakeSource{}, nil, nil); err == nil {
 		t.Error("expected error")
 	}
 	tok, err := NewToken()

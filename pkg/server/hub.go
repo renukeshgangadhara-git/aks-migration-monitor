@@ -91,6 +91,19 @@ func (h *Hub) Subscribe(after uint64) (backlog []Envelope, ch <-chan Envelope, c
 	}
 }
 
+// Reset clears the replay buffer and disconnects subscribers (used when a
+// new session starts). Sequence numbers keep increasing so stale
+// Last-Event-IDs can never match new events.
+func (h *Hub) Reset() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.ring = nil
+	for s := range h.subs {
+		close(s.ch)
+		delete(h.subs, s)
+	}
+}
+
 // Subscribers returns the number of connected clients.
 func (h *Hub) Subscribers() int {
 	h.mu.Lock()

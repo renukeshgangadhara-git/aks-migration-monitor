@@ -59,6 +59,28 @@ type Progress struct {
 	Unit  string `json:"unit"`
 }
 
+// Incident is one problem episode of one object: it opens when the object
+// enters a warning/error state and resolves when it returns to a healthy
+// state or is deleted. Incidents are kept for the whole session, so problems
+// that recovered during a migration are still on record.
+type Incident struct {
+	Cluster   string   `json:"cluster"`
+	Kind      string   `json:"kind"`
+	Namespace string   `json:"namespace,omitempty"`
+	Name      string   `json:"name"`
+	Severity  Severity `json:"severity"`
+	// Reasons lists each distinct reason in order, e.g. [Pending, ImagePullBackOff].
+	Reasons []string `json:"reasons"`
+	Detail  string   `json:"detail,omitempty"`
+	// PresentAtStart is true if the problem already existed when monitoring began.
+	PresentAtStart bool       `json:"presentAtStart,omitempty"`
+	FirstSeen      time.Time  `json:"firstSeen"`
+	LastSeen       time.Time  `json:"lastSeen"`
+	ResolvedAt     *time.Time `json:"resolvedAt,omitempty"`
+	// Resolution is the healthy reason that closed it (Ready, Bound, Completed) or "deleted".
+	Resolution string `json:"resolution,omitempty"`
+}
+
 // NamespaceSummary aggregates object states for one cluster namespace.
 type NamespaceSummary struct {
 	Cluster       string `json:"cluster"`

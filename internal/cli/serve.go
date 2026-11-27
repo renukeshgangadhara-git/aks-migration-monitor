@@ -28,17 +28,24 @@ func newServeCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "serve",
 		Short: "Live migration dashboard in the browser (read-only)",
-		Long: `Runs the same read-only monitor as "aksmig monitor" and serves a live dashboard:
-red/amber/green health per namespace for source and target, problem objects,
-Velero transfer progress, a live event feed, and each cluster's API footprint.
+		Long: `Serves a live dashboard in the browser: red/amber/green health per namespace
+for source and target, active and resolved problems, Velero transfer progress,
+a live event feed, and each cluster's API footprint.
+
+Three ways to start:
+  aksmig serve                       open a setup screen: pick kubeconfig contexts
+                                     and namespaces, run the safety check, start
+  aksmig serve --target-context ...  start monitoring immediately (same flags as monitor)
+  aksmig serve --demo                simulated migration, no cluster or kubeconfig
 
 The dashboard binds to 127.0.0.1 by default and is protected by a one-time
-token in the printed URL. It only serves GET requests and loads nothing from
-the internet, so it works air-gapped. Use --demo to preview it with simulated
-clusters (no kubeconfig is read and nothing is contacted).
+token in the printed URL. It loads nothing from the internet. Nothing in it
+can change a cluster; the only POST requests start or stop the local
+monitoring session.
 
 ` + monitorSafetyText,
-		Example: `  aksmig serve --source-context eks-prod --target-context aks-prod -n shop,catalog
+		Example: `  aksmig serve
+  aksmig serve --source-context eks-prod --target-context aks-prod -n shop,catalog
   aksmig serve --demo`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error { return runServe(cmd, o) },
@@ -55,7 +62,7 @@ clusters (no kubeconfig is read and nothing is contacted).
 }
 
 func runServe(cmd *cobra.Command, o *serveOptions) error {
-	host, _, err := net.SplitHostPort(o.listen)
+	host, port, err := net.SplitHostPort(o.listen)
 	if err != nil {
 		return fmt.Errorf("invalid --listen %q: %w", o.listen, err)
 	}
@@ -70,6 +77,17 @@ func runServe(cmd *cobra.Command, o *serveOptions) error {
 	if !loopback && (!o.allowRemote || !useTLS) {
 		return fmt.Errorf("refusing to expose the dashboard on %q: non-loopback addresses require --allow-remote and TLS", o.listen)
 	}
+	m := &o.monitor
+	direct := m.sourceContext != "" || m.targetContext != ""
+	if !m.demo && !direct && (len(m.scope.namespaces) > 0 || m.scope.allNamespaces) {
+		return fmt.Errorf("--namespaces needs --source-context and/or --target-context (or run `aksmig serve` without flags to use the setup screen)")
+	}
+	if direct && !m.demo {
+		// Fail fast on flag errors before opening a port.
+		if _, err := validateMonitorOptions(m); err != nil {
+			return err
+		}
+	}
 
 	// GitHub Codespaces forwards ports through https://<name>-<port>.<domain>.
 	// Accept exactly that host (the port stays private to your GitHub account
@@ -77,7 +95,6 @@ func runServe(cmd *cobra.Command, o *serveOptions) error {
 	var codespaceURL string
 	if loopback && os.Getenv("CODESPACES") == "true" {
 		name, domain := os.Getenv("CODESPACE_NAME"), os.Getenv("GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN")
-		_, port, _ := net.SplitHostPort(o.listen)
 		if name != "" && domain != "" && port != "0" {
 			fwd := fmt.Sprintf("%s-%s.%s", name, port, domain)
 			o.hosts = append(o.hosts, fwd)
@@ -85,39 +102,66 @@ func runServe(cmd *cobra.Command, o *serveOptions) error {
 		}
 	}
 
+	ctx, cancel := context.WithCancel(cmd.Context())
+	defer cancel()
+	log := Logger(cmd)
+	stderr := cmd.ErrOrStderr()
 	hub := server.NewHub(5000)
-	s, err := newSession(cmd, &o.monitor, hub.Publish)
-	if err != nil {
-		return err
-	}
-	defer s.close()
-	s.info.Demo = o.monitor.demo
-
 	token, err := server.NewToken()
 	if err != nil {
 		return err
 	}
-	srv, err := server.New(server.Config{Token: token, AllowedHosts: o.hosts, TLS: useTLS}, hub, s, Logger(cmd))
-	if err != nil {
-		return err
+	cfg := server.Config{Token: token, AllowedHosts: o.hosts, TLS: useTLS}
+
+	var (
+		srv        *server.Server
+		demo       *session
+		controller *setupController
+	)
+	if m.demo {
+		demo, err = newSession(log, cmd.OutOrStdout(), m, hub.Publish)
+		if err != nil {
+			return err
+		}
+		defer demo.close()
+		demo.info.Demo = true
+		if srv, err = server.New(cfg, hub, demo, nil, log); err != nil {
+			return err
+		}
+		printBanner(stderr, demo.info, m.scope)
+	} else {
+		controller = &setupController{base: *m, log: log, stdout: cmd.OutOrStdout(), stderr: stderr, hub: hub, parent: ctx}
+		if srv, err = server.New(cfg, hub, nil, controller, log); err != nil {
+			return err
+		}
+		controller.srv = srv
+		defer controller.Stop()
+		if direct {
+			rows, err := controller.start(ctx, *m)
+			if err != nil {
+				for _, r := range rows {
+					if len(r.Missing) > 0 {
+						fmt.Fprintf(stderr, "  %s/%s missing: %v\n", r.Cluster, r.Namespace, r.Missing)
+					}
+				}
+				return err
+			}
+		}
 	}
+
 	ln, err := net.Listen("tcp", o.listen)
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithCancel(cmd.Context())
-	defer cancel()
 	httpSrv := &http.Server{
 		Handler: srv.Handler(),
-		// Request contexts end with the session, so open SSE streams close on shutdown.
+		// Request contexts end with the command, so open SSE streams close on shutdown.
 		BaseContext:       func(net.Listener) context.Context { return ctx },
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    64 << 10,
 	}
 
-	stderr := cmd.ErrOrStderr()
-	printBanner(stderr, s.info, o.monitor.scope)
 	scheme := "http"
 	if useTLS {
 		scheme = "https"
@@ -126,11 +170,15 @@ func runServe(cmd *cobra.Command, o *serveOptions) error {
 	if loopback {
 		urlHost = net.JoinHostPort("127.0.0.1", portOf(ln.Addr()))
 	}
+	if !m.demo && !direct {
+		fmt.Fprintln(stderr, "aksmig: setup screen. Choose clusters and namespaces in the browser.")
+		fmt.Fprintln(stderr, "  All cluster access is read-only (observe mode), enforced by the safety guard.")
+	}
 	fmt.Fprintf(stderr, "Dashboard: %s://%s/?token=%s\n", scheme, urlHost, token)
 	if codespaceURL != "" {
 		fmt.Fprintf(stderr, "Codespaces: %s/?token=%s\n", codespaceURL, token)
 	}
-	fmt.Fprintln(stderr, "  The token is single-use per browser, exchanged for a session cookie. Don't share this URL.")
+	fmt.Fprintln(stderr, "  The token is exchanged for a session cookie. Don't share this URL. Ctrl+C to stop.")
 	fmt.Fprintln(stderr)
 
 	serveErr := make(chan error, 1)
@@ -146,14 +194,26 @@ func runServe(cmd *cobra.Command, o *serveOptions) error {
 		}
 		close(serveErr)
 	}()
-
 	go func() {
 		if err, ok := <-serveErr; ok && err != nil {
-			Logger(cmd).Error("dashboard server failed", "err", err)
+			log.Error("dashboard server failed", "err", err)
 			cancel()
 		}
 	}()
-	runErr := runSession(ctx, s, &o.monitor)
+
+	var runErr error
+	if demo != nil {
+		runErr = runSession(ctx, demo, m)
+	} else {
+		wait := ctx
+		if m.duration > 0 {
+			var c context.CancelFunc
+			wait, c = context.WithTimeout(ctx, m.duration)
+			defer c()
+		}
+		<-wait.Done()
+		runErr = controller.Stop()
+	}
 	cancel()
 
 	shutdownCtx, done := context.WithTimeout(context.Background(), 5*time.Second)

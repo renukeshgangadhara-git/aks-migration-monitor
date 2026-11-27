@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"sort"
 
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
@@ -70,6 +71,36 @@ func RESTConfig(o Options) (*rest.Config, string, error) {
 		return nil, "", fmt.Errorf("build client config for context %q: %w", ctxName, err)
 	}
 	return cfg, ctxName, nil
+}
+
+// ContextInfo describes a kubeconfig context without any credentials.
+type ContextInfo struct {
+	Name    string
+	Cluster string
+	Server  string
+	Current bool
+}
+
+// ListContexts returns kubeconfig contexts sorted by name.
+func ListContexts(kubeconfig string) ([]ContextInfo, error) {
+	rules := clientcmd.NewDefaultClientConfigLoadingRules()
+	if kubeconfig != "" {
+		rules.ExplicitPath = kubeconfig
+	}
+	raw, err := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(rules, &clientcmd.ConfigOverrides{}).RawConfig()
+	if err != nil {
+		return nil, fmt.Errorf("load kubeconfig: %w", err)
+	}
+	out := make([]ContextInfo, 0, len(raw.Contexts))
+	for name, c := range raw.Contexts {
+		ci := ContextInfo{Name: name, Cluster: c.Cluster, Current: name == raw.CurrentContext}
+		if cl, ok := raw.Clusters[c.Cluster]; ok {
+			ci.Server = cl.Server
+		}
+		out = append(out, ci)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
 }
 
 // Connect builds guarded clients for a kubeconfig context.

@@ -18,12 +18,66 @@
     </div>
   </div>
   <div class="top-right">
-    <span class="badge badge-safe" id="mode" title="The dashboard and the monitor are read-only">OBSERVE · READ-ONLY</span>
+    <span class="badge badge-safe" id="mode" title="aksmig only reads from clusters">OBSERVE · READ-ONLY</span>
+    <button class="chip" id="stop" hidden>Stop / change clusters</button>
     <span class="conn" id="conn"><span class="dot"></span><span class="conn-text">connecting</span></span>
   </div>
 </header>
 
-<main>
+<!-- Setup screen (shown when no session is running) -->
+<main id="setup-view" hidden>
+  <section class="setup card" aria-labelledby="setup-title">
+    <h2 id="setup-title">Connect to your migration</h2>
+    <p class="hint">Pick the kubeconfig contexts and namespaces to watch. aksmig only reads: it never creates, changes or deletes anything, and never reads Secret contents.</p>
+
+    <div class="form-grid">
+      <label>Source cluster (migrating from)
+        <select id="s-source"><option value="">(none)</option></select>
+      </label>
+      <label>Target cluster (AKS)
+        <select id="s-target"><option value="">(none)</option></select>
+      </label>
+    </div>
+
+    <fieldset class="ns-pick">
+      <legend>Namespaces to watch</legend>
+      <div class="ns-actions">
+        <button class="chip" type="button" id="s-load">Load namespaces from clusters</button>
+        <span class="hint" id="s-load-msg"></span>
+      </div>
+      <div class="ns-options" id="s-ns-list"></div>
+      <label>Or type names (comma-separated)
+        <input type="text" id="s-ns-text" placeholder="shop, catalog" autocomplete="off" spellcheck="false">
+      </label>
+    </fieldset>
+
+    <div class="form-grid">
+      <label>Velero namespace (leave empty if Velero isn't used)
+        <input type="text" id="s-velero" value="velero" autocomplete="off" spellcheck="false">
+      </label>
+    </div>
+
+    <div class="setup-actions">
+      <button class="btn" type="button" id="s-check">Run safety check</button>
+      <button class="btn btn-primary" type="button" id="s-start">Start monitoring</button>
+      <span class="hint" id="s-msg" role="status"></span>
+    </div>
+
+    <div id="s-check-out" hidden>
+      <h3>Safety check</h3>
+      <div class="table-wrap">
+        <table class="table" id="s-check-table">
+          <thead><tr><th>Cluster</th><th>Namespace</th><th>Monitor reads</th><th>Write access held</th><th>Can read Secrets</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <p class="hint">Write access is never used: the safety guard blocks it. For customer clusters, prefer a read-only identity (<code>aksmig safety rbac</code>).</p>
+    </div>
+  </section>
+</main>
+
+<!-- Live dashboard (shown while a session runs) -->
+<main id="dash-view" hidden>
   <section class="clusters" id="clusters" aria-label="Clusters and API footprint"></section>
 
   <section aria-labelledby="ns-title">
@@ -37,10 +91,17 @@
 
   <div class="two-col">
     <section aria-labelledby="problems-title">
-      <div class="section-head"><h2 id="problems-title">Problems</h2><span class="count" id="problem-count">0</span></div>
+      <div class="section-head">
+        <h2 id="problems-title">Problems</h2>
+        <span class="count" id="problem-count">0</span>
+        <div class="tabs" role="tablist">
+          <button class="tab" role="tab" id="tab-active" aria-selected="true">Active</button>
+          <button class="tab" role="tab" id="tab-resolved" aria-selected="false">Resolved <span id="resolved-count">0</span></button>
+        </div>
+      </div>
       <div class="table-wrap">
         <table class="table" id="problems">
-          <thead><tr><th>Cluster</th><th>Object</th><th>Reason</th><th>Detail</th></tr></thead>
+          <thead><tr><th>Cluster</th><th>Object</th><th>Reason</th><th id="problems-col4">Detail</th></tr></thead>
           <tbody></tbody>
         </table>
         <p class="empty" id="problems-empty">No problems detected.</p>

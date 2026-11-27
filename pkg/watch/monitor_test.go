@@ -217,6 +217,31 @@ func TestMonitorEmitsChangesAndStaysReadOnly(t *testing.T) {
 		t.Errorf("unexpected shop summary %+v", shop)
 	}
 
+	// Recover the crashing pod: its incident must be resolved but kept.
+	if _, err := cs.CoreV1().Pods("shop").UpdateStatus(ctxb, healthy, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	rec.waitFor(t, "recovered", func(e Event) bool { return e.Name == "orders-api-1" && e.Reason == "Ready" })
+	var resolved, startProblem, transferFailed bool
+	for _, inc := range mon.Incidents() {
+		switch {
+		case inc.Name == "orders-api-1":
+			resolved = inc.ResolvedAt != nil && inc.Resolution == "Ready" && !inc.PresentAtStart &&
+				strings.Join(inc.Reasons, ",") == "CrashLoopBackOff"
+		case inc.Name == "orders-api-2":
+			startProblem = inc.PresentAtStart && inc.ResolvedAt == nil
+		case inc.Kind == "PodVolumeRestore":
+			transferFailed = inc.Severity == SeverityError && inc.ResolvedAt == nil
+		}
+	}
+	if !resolved || !startProblem || !transferFailed {
+		t.Errorf("unexpected incidents (resolved=%v startProblem=%v transferFailed=%v): %+v",
+			resolved, startProblem, transferFailed, mon.Incidents())
+	}
+	if inc := mon.Incidents(); len(inc) == 0 || inc[0].ResolvedAt != nil {
+		t.Error("open incidents must be listed first")
+	}
+
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatal(err)

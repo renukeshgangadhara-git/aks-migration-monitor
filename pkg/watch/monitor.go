@@ -69,6 +69,9 @@ type Monitor struct {
 	progress  map[string]progressMark
 	lastEvent map[string]time.Time
 	tracked   map[string][]string // cluster -> watched resource descriptions
+	incidents []*Incident
+	open      map[string]*Incident // cluster/kind/ns/name -> open incident
+	synced    bool
 }
 
 type progressMark struct {
@@ -102,6 +105,7 @@ func New(sink func(Event), opts Options, targets ...Target) *Monitor {
 		progress:  map[string]progressMark{},
 		lastEvent: map[string]time.Time{},
 		tracked:   map[string][]string{},
+		open:      map[string]*Incident{},
 	}
 }
 
@@ -121,6 +125,9 @@ func (m *Monitor) Run(ctx context.Context) error {
 		}
 		return fmt.Errorf("watch caches did not sync")
 	}
+	m.mu.Lock()
+	m.synced = true
+	m.mu.Unlock()
 	for _, t := range m.targets {
 		m.emit(Event{Cluster: t.Name, Kind: "Monitor", Name: t.Name, Reason: "Synced", Severity: SeverityInfo,
 			Message: fmt.Sprintf("watching %s", joinSorted(m.trackedFor(t.Name)))})
@@ -240,6 +247,7 @@ func (m *Monitor) setStatus(cluster string, st Status) (prev Status, existed boo
 	key := st.Kind + "/" + st.Namespace + "/" + st.Name
 	prev, existed = byKey[key]
 	byKey[key] = st
+	m.trackIncident(cluster, st, !existed)
 	return prev, existed
 }
 
@@ -247,6 +255,89 @@ func (m *Monitor) deleteStatus(cluster, kind, ns, name string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.status[cluster], kind+"/"+ns+"/"+name)
+	if inc := m.open[cluster+"/"+kind+"/"+ns+"/"+name]; inc != nil {
+		m.resolve(inc, "deleted")
+	}
+}
+
+// maxIncidents bounds memory; the oldest resolved incidents are dropped first.
+const maxIncidents = 2000
+
+// trackIncident opens, updates or resolves the incident for an object.
+// Caller holds m.mu.
+func (m *Monitor) trackIncident(cluster string, st Status, firstSight bool) {
+	key := cluster + "/" + st.Kind + "/" + st.Namespace + "/" + st.Name
+	inc := m.open[key]
+	now := m.opts.Now()
+	if st.Severity == SeverityInfo {
+		if inc != nil {
+			m.resolve(inc, st.Reason)
+		}
+		return
+	}
+	if inc == nil {
+		inc = &Incident{Cluster: cluster, Kind: st.Kind, Namespace: st.Namespace, Name: st.Name,
+			FirstSeen: now, PresentAtStart: firstSight && !m.synced}
+		m.open[key] = inc
+		m.incidents = append(m.incidents, inc)
+		m.trimIncidents()
+	}
+	inc.LastSeen = now
+	inc.Detail = st.Detail
+	if st.Severity.rank() > inc.Severity.rank() {
+		inc.Severity = st.Severity
+	}
+	if n := len(inc.Reasons); n == 0 || inc.Reasons[n-1] != st.Reason {
+		inc.Reasons = append(inc.Reasons, st.Reason)
+	}
+}
+
+func (m *Monitor) resolve(inc *Incident, how string) {
+	now := m.opts.Now()
+	inc.ResolvedAt = &now
+	inc.Resolution = how
+	delete(m.open, inc.Cluster+"/"+inc.Kind+"/"+inc.Namespace+"/"+inc.Name)
+}
+
+func (m *Monitor) trimIncidents() {
+	for len(m.incidents) > maxIncidents {
+		drop := -1
+		for i, inc := range m.incidents {
+			if inc.ResolvedAt != nil {
+				drop = i
+				break
+			}
+		}
+		if drop < 0 {
+			drop = 0
+		}
+		m.incidents = append(m.incidents[:drop], m.incidents[drop+1:]...)
+	}
+}
+
+// Incidents returns copies of all incidents: open ones first, then resolved,
+// each group newest first.
+func (m *Monitor) Incidents() []Incident {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]Incident, 0, len(m.incidents))
+	for _, inc := range m.incidents {
+		c := *inc
+		c.Reasons = append([]string(nil), inc.Reasons...)
+		if inc.ResolvedAt != nil {
+			t := *inc.ResolvedAt
+			c.ResolvedAt = &t
+		}
+		out = append(out, c)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		ai, aj := out[i].ResolvedAt == nil, out[j].ResolvedAt == nil
+		if ai != aj {
+			return ai
+		}
+		return out[i].LastSeen.After(out[j].LastSeen)
+	})
+	return out
 }
 
 func statusEvent(cluster string, st Status, initial bool) Event {

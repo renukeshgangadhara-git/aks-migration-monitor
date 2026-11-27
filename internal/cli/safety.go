@@ -212,10 +212,33 @@ var writeVerbs = map[string]bool{"create": true, "update": true, "patch": true, 
 	"*": true, "escalate": true, "bind": true, "impersonate": true, "approve": true}
 
 func runSafetyCheck(cmd *cobra.Command, cl *kube.Cluster, scope scopeFlags) error {
-	ctx := cmd.Context()
 	out := cmd.OutOrStdout()
 	fmt.Fprintf(out, "Checking context %q (%s)\n\n", cl.Context, cl.Host)
+	results, err := checkRows(cmd.Context(), cl, scope)
+	if err != nil {
+		return err
+	}
+	printCheck(out, results)
 
+	fp := cl.Guard.Footprint()
+	fmt.Fprintf(out, "\nAPI footprint of this check: writes=%d reads=%d self-reviews=%d blocked=%d\n", fp.Writes, fp.Reads, fp.Reviews, fp.Blocked)
+	return missingErr(results)
+}
+
+func missingErr(rows []checkRow) error {
+	var missing int
+	for _, r := range rows {
+		missing += len(r.missing)
+	}
+	if missing > 0 {
+		return fmt.Errorf("identity is missing %d read permission(s) needed by aksmig monitor; see `aksmig safety rbac`", missing)
+	}
+	return nil
+}
+
+// checkRows runs SelfSubjectAccessReview/RulesReview (they persist nothing)
+// for every namespace in scope.
+func checkRows(ctx context.Context, cl *kube.Cluster, scope scopeFlags) ([]checkRow, error) {
 	var results []checkRow
 	for _, ns := range scope.guardScope() {
 		res := checkRow{ns: ns}
@@ -231,7 +254,7 @@ func runSafetyCheck(cmd *cobra.Command, cl *kube.Cluster, scope scopeFlags) erro
 				for _, verb := range []string{"list", "watch"} {
 					ok, err := canI(ctx, cl, ns, r.Group, res2, verb)
 					if err != nil {
-						return err
+						return nil, err
 					}
 					if !ok {
 						res.missing = append(res.missing, fmt.Sprintf("%s %s", verb, groupRes(r.Group, res2)))
@@ -242,7 +265,7 @@ func runSafetyCheck(cmd *cobra.Command, cl *kube.Cluster, scope scopeFlags) erro
 		review, err := cl.Typed.AuthorizationV1().SelfSubjectRulesReviews().Create(ctx,
 			&authv1.SelfSubjectRulesReview{Spec: authv1.SelfSubjectRulesReviewSpec{Namespace: ns}}, metav1.CreateOptions{})
 		if err != nil {
-			return fmt.Errorf("rules review in %s: %w", ns, err)
+			return nil, fmt.Errorf("rules review in %s: %w", ns, err)
 		}
 		res.incomplete = review.Status.Incomplete
 		writes := map[string]bool{}
@@ -268,20 +291,7 @@ func runSafetyCheck(cmd *cobra.Command, cl *kube.Cluster, scope scopeFlags) erro
 		sort.Strings(res.writes)
 		results = append(results, res)
 	}
-
-	printCheck(out, results)
-
-	fp := cl.Guard.Footprint()
-	fmt.Fprintf(out, "\nAPI footprint of this check: writes=%d reads=%d self-reviews=%d blocked=%d\n", fp.Writes, fp.Reads, fp.Reviews, fp.Blocked)
-
-	var missing int
-	for _, r := range results {
-		missing += len(r.missing)
-	}
-	if missing > 0 {
-		return fmt.Errorf("identity is missing %d read permission(s) needed by aksmig monitor; see `aksmig safety rbac`", missing)
-	}
-	return nil
+	return results, nil
 }
 
 type checkRow struct {

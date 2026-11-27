@@ -51,6 +51,37 @@ aksmig serve --demo
    ```
 3. Open the **`Codespaces: https://…/?token=…`** link it prints. Port 8484 stays private to your GitHub account; don't make it public.
 
+### Test with throwaway clusters (kind)
+
+Two local kind clusters stand in for a migration's source and target. Only the codespace is affected.
+
+```bash
+./hack/kind-env.sh up          # create kind-aksmig-source + kind-aksmig-target, deploy sample apps on the source
+./bin/aksmig serve             # setup screen: pick the two contexts and namespaces shop, catalog, then Start
+
+# in a second terminal, simulate the migration and its problems:
+./hack/kind-env.sh migrate       # apps appear on the target
+./hack/kind-env.sh bad-image     # ImagePullBackOff on target (fix-image to recover)
+./hack/kind-env.sh crash         # CrashLoopBackOff on target (fix-crash to recover)
+./hack/kind-env.sh pvc-pending   # PVC waiting for an AKS-only StorageClass
+./hack/kind-env.sh unschedulable # pod that can't be scheduled
+./hack/kind-env.sh cutover       # drain the source (rollback to undo)
+./hack/kind-env.sh down          # delete both clusters
+```
+
+Leave Velero namespace empty on the setup screen (kind has no Velero), or install Velero yourself to see transfers.
+
+### Test with your real clusters
+
+Make their contexts available in the codespace terminal, then run `./bin/aksmig serve` and pick them on the setup screen:
+
+```bash
+az login --use-device-code && az aks get-credentials -g <rg> -n <aks-name>        # AKS
+aws configure sso && aws eks update-kubeconfig --name <eks-name> --region <rg>    # EKS (needs the aws CLI)
+```
+
+Credentials then live in your codespace: use a read-only identity (`aksmig safety rbac`), and delete the codespace when you're done.
+
 ## Build & test
 
 Requires Go 1.23+.

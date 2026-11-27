@@ -58,7 +58,9 @@ holds, and whether it can read Secret contents.
 
 | Property | Implementation |
 |---|---|
-| Read-only | Only `GET`/`HEAD` are routed; everything else gets `405`. No endpoint changes anything locally or on a cluster |
+| Read-only toward clusters | No endpoint can change anything on a cluster. The only `POST`s (`/api/setup/check`, `/api/session/start`, `/api/session/stop`) control the local monitoring session or run the read-only safety check; they exist only on the setup screen (not in `--demo`). Everything else is `GET`/`HEAD`, otherwise `405` |
+| CSRF-safe | `POST`s require the `X-Aksmig-Request: 1` header (forces a CORS preflight that's never granted), a JSON body ≤64 KB, and a same-origin `Origin` |
+| Safe start | The setup screen runs the safety check before every start and refuses to start with missing read permissions |
 | Local by default | Binds `127.0.0.1:8484`. Non-loopback addresses are refused unless both `--allow-remote` and TLS are given |
 | Authenticated | A random 256-bit token in the printed URL is exchanged for an `HttpOnly`, `SameSite=Strict` cookie (and removed from the URL). API clients use `Authorization: Bearer`. Comparison is constant-time |
 | DNS-rebinding safe | The `Host` header must be loopback or an explicitly allowed host |

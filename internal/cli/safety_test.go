@@ -77,6 +77,21 @@ func TestMonitorRequiresExplicitScope(t *testing.T) {
 	}
 }
 
+func TestServeFlagValidation(t *testing.T) {
+	cases := map[string][]string{
+		"namespaces without context": {"serve", "-n", "shop"},
+		"public listen without tls":  {"serve", "--demo", "--listen", "0.0.0.0:0"},
+		"allow-remote without tls":   {"serve", "--demo", "--listen", "0.0.0.0:0", "--allow-remote"},
+		"half tls":                   {"serve", "--demo", "--tls-cert", "x.pem"},
+		"bad listen":                 {"serve", "--demo", "--listen", "nope"},
+	}
+	for name, args := range cases {
+		if code, _, _ := run(args...); code != ExitError {
+			t.Errorf("%s: code=%d, want %d", name, code, ExitError)
+		}
+	}
+}
+
 func TestGuardScopeIncludesVelero(t *testing.T) {
 	s := scopeFlags{namespaces: []string{"shop", "catalog", "shop"}, veleroNamespace: "velero"}
 	if got := strings.Join(s.guardScope(), ","); got != "catalog,shop,velero" {
