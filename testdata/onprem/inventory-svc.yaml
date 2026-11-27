@@ -1,0 +1,117 @@
+# On-prem / vanilla fixture: NFS provisioner, MetalLB static IP, Docker Hub
+# images with implicit :latest, private registry, Calico network policy,
+# hostPath volume, Windows workload.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: nfs-client
+provisioner: k8s-sigs.io/nfs-subdir-external-provisioner
+parameters:
+  archiveOnDelete: "false"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: registry-creds
+  namespace: inventory
+type: kubernetes.io/dockerconfigjson
+data:
+  # base64('{"auths":{"registry.corp.local":{"auth":"CANARY-ONPREM-DOCKERCFG-01"}}}')
+  .dockerconfigjson: eyJhdXRocyI6eyJyZWdpc3RyeS5jb3JwLmxvY2FsIjp7ImF1dGgiOiJDQU5BUlktT05QUkVNLURPQ0tFUkNGRy0wMSJ9fX0=
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inventory-svc
+  namespace: inventory
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: inventory-svc
+  template:
+    metadata:
+      labels:
+        app: inventory-svc
+    spec:
+      imagePullSecrets:
+        - name: registry-creds
+      containers:
+        - name: app
+          image: registry.corp.local:5000/inventory/inventory-svc:3.1
+          command:
+            - /bin/app
+            - --db=mysql://inv:CANARY-ONPREM-CMDURL-01@mysql.corp.local/inv
+        - name: cache
+          image: redis
+          env:
+            - name: REDIS_PASSWORD
+              value: CANARY-ONPREM-ENV-01
+      volumes:
+        - name: host-logs
+          hostPath:
+            path: /var/log/inventory
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: inventory-shared
+  namespace: inventory
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: nfs-client
+  resources:
+    requests:
+      storage: 100Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: inventory-svc
+  namespace: inventory
+  annotations:
+    metallb.universe.tf/address-pool: production
+spec:
+  type: LoadBalancer
+  loadBalancerIP: 192.168.10.50
+  selector:
+    app: inventory-svc
+  ports:
+    - port: 443
+      targetPort: 8443
+---
+apiVersion: crd.projectcalico.org/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-frontend
+  namespace: inventory
+spec:
+  selector: app == 'inventory-svc'
+  ingress:
+    - action: Allow
+      source:
+        selector: app == 'frontend'
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: legacy-billing
+  namespace: inventory
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: legacy-billing
+  template:
+    metadata:
+      labels:
+        app: legacy-billing
+    spec:
+      nodeSelector:
+        kubernetes.io/os: windows
+      securityContext:
+        windowsOptions:
+          gmsaCredentialSpecName: billing-gmsa
+      containers:
+        - name: billing
+          image: mcr.microsoft.com/dotnet/framework/aspnet:4.8-windowsservercore-ltsc2019

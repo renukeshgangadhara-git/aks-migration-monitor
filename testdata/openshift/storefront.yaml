@@ -1,0 +1,48 @@
+# OpenShift fixture: Route, DeploymentConfig, SCC, internal image registry.
+apiVersion: apps.openshift.io/v1
+kind: DeploymentConfig
+metadata:
+  name: storefront
+  namespace: web
+spec:
+  replicas: 2
+  selector:
+    app: storefront
+  template:
+    metadata:
+      labels:
+        app: storefront
+    spec:
+      containers:
+        - name: storefront
+          image: image-registry.openshift-image-registry.svc:5000/web/storefront:4.2
+          env:
+            - name: SESSION_SECRET
+              value: CANARY-OCP-ENV-01
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: storefront
+  namespace: web
+spec:
+  host: shop.apps.ocp.example.com
+  to:
+    kind: Service
+    name: storefront
+  tls:
+    termination: edge
+    key: |
+      -----BEGIN EC PRIVATE KEY-----
+      CANARY-OCP-ROUTEKEY-01
+      -----END EC PRIVATE KEY-----
+---
+apiVersion: security.openshift.io/v1
+kind: SecurityContextConstraints
+metadata:
+  name: storefront-anyuid
+allowPrivilegedContainer: false
+runAsUser:
+  type: RunAsAny
+seLinuxContext:
+  type: MustRunAs

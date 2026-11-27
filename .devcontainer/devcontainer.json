@@ -1,0 +1,17 @@
+{
+  "name": "aksmig",
+  "image": "mcr.microsoft.com/devcontainers/go:1-1.26-bookworm",
+  "postCreateCommand": "go mod download && go build -o bin/aksmig ./cmd/aksmig",
+  "forwardPorts": [8484],
+  "portsAttributes": {
+    "8484": {
+      "label": "aksmig dashboard",
+      "onAutoForward": "notify"
+    }
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": ["golang.go"]
+    }
+  }
+}

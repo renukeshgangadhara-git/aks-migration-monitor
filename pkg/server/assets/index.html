@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>aksmig live monitor</title>
+<link rel="stylesheet" href="app.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <span class="logo" aria-hidden="true"></span>
+    <div>
+      <h1>aksmig live monitor</h1>
+      <p class="sub" id="scope">connecting…</p>
+    </div>
+  </div>
+  <div class="top-right">
+    <span class="badge badge-safe" id="mode" title="The dashboard and the monitor are read-only">OBSERVE · READ-ONLY</span>
+    <span class="conn" id="conn"><span class="dot"></span><span class="conn-text">connecting</span></span>
+  </div>
+</header>
+
+<main>
+  <section class="clusters" id="clusters" aria-label="Clusters and API footprint"></section>
+
+  <section aria-labelledby="ns-title">
+    <div class="section-head">
+      <h2 id="ns-title">Namespaces</h2>
+      <p class="hint">Select a namespace to filter problems and events.</p>
+      <button class="chip" id="clear-ns" hidden>Clear filter</button>
+    </div>
+    <div class="ns-grid" id="ns-grid"><p class="empty">Waiting for the first sync…</p></div>
+  </section>
+
+  <div class="two-col">
+    <section aria-labelledby="problems-title">
+      <div class="section-head"><h2 id="problems-title">Problems</h2><span class="count" id="problem-count">0</span></div>
+      <div class="table-wrap">
+        <table class="table" id="problems">
+          <thead><tr><th>Cluster</th><th>Object</th><th>Reason</th><th>Detail</th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <p class="empty" id="problems-empty">No problems detected.</p>
+      </div>
+    </section>
+
+    <section aria-labelledby="transfers-title">
+      <div class="section-head"><h2 id="transfers-title">Data transfers</h2><span class="count" id="transfer-count">0</span></div>
+      <ul class="transfers" id="transfers"></ul>
+      <p class="empty" id="transfers-empty">No Velero transfers observed.</p>
+    </section>
+  </div>
+
+  <section aria-labelledby="events-title">
+    <div class="section-head">
+      <h2 id="events-title">Live events</h2>
+      <div class="filters">
+        <label>Severity
+          <select id="f-sev">
+            <option value="info">All</option>
+            <option value="warning">Warnings and errors</option>
+            <option value="error">Errors only</option>
+          </select>
+        </label>
+        <label>Cluster
+          <select id="f-cluster"><option value="">All</option></select>
+        </label>
+        <label class="grow">Search
+          <input type="search" id="f-q" placeholder="name, reason, message" autocomplete="off">
+        </label>
+        <button class="chip" id="pause" aria-pressed="false">Pause</button>
+      </div>
+    </div>
+    <ol class="events" id="events" aria-live="polite"></ol>
+    <p class="empty" id="events-empty">No events yet. A healthy cluster starts quietly.</p>
+  </section>
+</main>
+
+<footer class="foot">
+  <span id="foot-version"></span>
+  <span>Nothing on this page can change a cluster. Data stays on this machine.</span>
+</footer>
+</body>
+</html>

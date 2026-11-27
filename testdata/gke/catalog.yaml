@@ -1,0 +1,149 @@
+# GKE fixture: Workload Identity, PD CSI, GCE ingress with BackendConfig and
+# ManagedCertificate, Artifact Registry images, spot node pool, arm64 affinity.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: catalog
+  namespace: catalog
+  annotations:
+    iam.gke.io/gcp-service-account: catalog@my-project.iam.gserviceaccount.com
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: catalog-tls
+  namespace: catalog
+type: kubernetes.io/tls
+stringData:
+  tls.crt: |
+    -----BEGIN CERTIFICATE-----
+    MIIBfake
+    -----END CERTIFICATE-----
+  tls.key: |
+    -----BEGIN PRIVATE KEY-----
+    CANARY-GKE-TLSKEY-01
+    -----END PRIVATE KEY-----
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: catalog-config
+  namespace: catalog
+data:
+  DATABASE_URL: postgres://catalog:CANARY-GKE-URLPASS-01@10.0.0.5:5432/catalog
+  signing.pem: |
+    -----BEGIN RSA PRIVATE KEY-----
+    CANARY-GKE-PEM-01
+    -----END RSA PRIVATE KEY-----
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: catalog-cache
+  namespace: catalog
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: premium-rwo
+  resources:
+    requests:
+      storage: 50Gi
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: catalog
+  namespace: catalog
+spec:
+  serviceName: catalog
+  replicas: 2
+  selector:
+    matchLabels:
+      app: catalog
+  template:
+    metadata:
+      labels:
+        app: catalog
+    spec:
+      serviceAccountName: catalog
+      nodeSelector:
+        cloud.google.com/gke-nodepool: arm-pool
+        cloud.google.com/gke-spot: "true"
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/arch
+                    operator: In
+                    values: [arm64]
+      tolerations:
+        - key: cloud.google.com/gke-spot
+          operator: Equal
+          value: "true"
+          effect: NoSchedule
+      containers:
+        - name: catalog
+          image: europe-west1-docker.pkg.dev/my-project/apps/catalog:1.9.0
+          env:
+            - name: STRIPE_API_KEY
+              value: CANARY-GKE-ENV-01
+        - name: cloudsql-proxy
+          image: gcr.io/cloud-sql-connectors/cloud-sql-proxy:2.8.0
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: standard-rwo
+        resources:
+          requests:
+            storage: 10Gi
+---
+apiVersion: cloud.google.com/v1
+kind: BackendConfig
+metadata:
+  name: catalog
+  namespace: catalog
+spec:
+  healthCheck:
+    requestPath: /healthz
+---
+apiVersion: networking.gke.io/v1
+kind: ManagedCertificate
+metadata:
+  name: catalog
+  namespace: catalog
+spec:
+  domains: [catalog.example.com]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: catalog
+  namespace: catalog
+  annotations:
+    cloud.google.com/backend-config: '{"default": "catalog"}'
+    cloud.google.com/neg: '{"ingress": true}'
+spec:
+  type: ClusterIP
+  selector:
+    app: catalog
+  ports:
+    - port: 80
+      targetPort: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: catalog
+  namespace: catalog
+  annotations:
+    kubernetes.io/ingress.class: gce
+    kubernetes.io/ingress.global-static-ip-name: catalog-ip
+    networking.gke.io/managed-certificates: catalog
+spec:
+  defaultBackend:
+    service:
+      name: catalog
+      port:
+        number: 80

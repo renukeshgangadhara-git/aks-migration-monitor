@@ -1,0 +1,14 @@
+/bin/
+/dist/
+/out/
+*.exe
+*.test
+coverage.out
+
+# aksmig outputs can describe real infrastructure; keep them out of Git by default.
+inventory*.json
+assessment/
+*.kubeconfig
+kubeconfig*
+.env
+/.gotmp/

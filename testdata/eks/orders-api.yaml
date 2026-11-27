@@ -1,0 +1,167 @@
+# EKS fixture: IRSA, EBS gp3, ALB ingress, NLB service, ECR images, nodegroup
+# selectors, spot capacity and a removed PodDisruptionBudget API.
+# Every value containing "CANARY" must never appear in aksmig output.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: shop
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: gp3
+provisioner: ebs.csi.aws.com
+parameters:
+  type: gp3
+  encrypted: "true"
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: orders-api
+  namespace: shop
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/orders-api
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: orders-db
+  namespace: shop
+  annotations:
+    kubectl.kubernetes.io/last-applied-configuration: |
+      {"apiVersion":"v1","kind":"Secret","metadata":{"name":"orders-db","namespace":"shop"},"stringData":{"conn":"CANARY-EKS-LASTAPPLIED-01"}}
+type: Opaque
+data:
+  # base64("CANARY-EKS-SECRET-DATA-01")
+  password: Q0FOQVJZLUVLUy1TRUNSRVQtREFUQS0wMQ==
+  # base64("admin") under a non-sensitive key name
+  username: YWRtaW4=
+stringData:
+  conn: Server=orders.cluster-abc.eu-west-1.rds.amazonaws.com;Password=CANARY-EKS-STRINGDATA-01
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: orders-config
+  namespace: shop
+data:
+  LOG_LEVEL: info
+  DB_PASSWORD: CANARY-EKS-CONFIGMAP-01
+  app.properties: |
+    server.port=8080
+    spring.datasource.password=CANARY-EKS-PROPERTIES-01
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: orders-data
+  namespace: shop
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: gp3
+  resources:
+    requests:
+      storage: 20Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders-api
+  namespace: shop
+  labels:
+    app: orders-api
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: orders-api
+  template:
+    metadata:
+      labels:
+        app: orders-api
+    spec:
+      serviceAccountName: orders-api
+      nodeSelector:
+        eks.amazonaws.com/nodegroup: general
+        eks.amazonaws.com/capacityType: SPOT
+      containers:
+        - name: api
+          image: 123456789012.dkr.ecr.eu-west-1.amazonaws.com/orders-api:2.4.1
+          args:
+            - --metrics-token=CANARY-EKS-ARG-01
+          env:
+            - name: API_TOKEN
+              value: CANARY-EKS-ENV-01
+            - name: AWS_REGION
+              value: eu-west-1
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: orders-db
+                  key: password
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+        - name: log-router
+          image: public.ecr.aws/aws-observability/aws-for-fluent-bit:2.32.0
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: orders-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: orders-api
+  namespace: shop
+  annotations:
+    service.beta.kubernetes.io/aws-load-balancer-type: nlb
+    service.beta.kubernetes.io/aws-load-balancer-internal: "true"
+spec:
+  type: LoadBalancer
+  selector:
+    app: orders-api
+  ports:
+    - port: 80
+      targetPort: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: orders-api
+  namespace: shop
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/certificate-arn: arn:aws:acm:eu-west-1:123456789012:certificate/abc
+spec:
+  ingressClassName: alb
+  rules:
+    - host: orders.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: orders-api
+                port:
+                  number: 80
+---
+apiVersion: policy/v1beta1
+kind: PodDisruptionBudget
+metadata:
+  name: orders-api
+  namespace: shop
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: orders-api

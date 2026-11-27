@@ -1,0 +1,41 @@
+# Example aksmig mapping file. Pass it with: aksmig transform --mapping mapping.yaml
+# ${VAR} references are read from the environment; unset variables are an error.
+
+storageClasses:
+  # EKS
+  gp3: managed-csi-premium
+  gp2: managed-csi
+  efs-sc: azurefile-csi-premium
+  # GKE
+  standard-rwo: managed-csi
+  premium-rwo: managed-csi-premium
+  # On-prem
+  nfs-client: azurefile-csi-nfs
+  # Legacy AKS in-tree classes
+  managed-premium-legacy: managed-csi-premium
+
+ingress:
+  alb: webapprouting.kubernetes.azure.com          # AKS application routing (managed NGINX)
+  gce: webapprouting.kubernetes.azure.com
+  azure/application-gateway: azure-alb-external    # Application Gateway for Containers
+
+registries:
+  123456789012.dkr.ecr.eu-west-1.amazonaws.com: myacr.azurecr.io
+  europe-west1-docker.pkg.dev/my-project: myacr.azurecr.io/my-project
+  registry.corp.local:5000: myacr.azurecr.io
+  docker.io: myacr.azurecr.io/dockerhub
+
+identities:
+  arn:aws:iam::123456789012:role/orders-api: 00000000-0000-0000-0000-000000000001
+  catalog@my-project.iam.gserviceaccount.com: 00000000-0000-0000-0000-000000000002
+  payments-identity: 00000000-0000-0000-0000-000000000003
+
+nodePools:
+  eks.amazonaws.com/nodegroup=general: kubernetes.azure.com/agentpool=user1
+  cloud.google.com/gke-nodepool=arm-pool: kubernetes.azure.com/agentpool=armpool
+  eks.amazonaws.com/capacityType=SPOT: kubernetes.azure.com/scalesetpriority=spot
+  cloud.google.com/gke-spot=true: kubernetes.azure.com/scalesetpriority=spot
+
+keyVault:
+  name: kv-orders-prod
+  tenantId: ${AZURE_TENANT_ID}

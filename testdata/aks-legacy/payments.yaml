@@ -1,0 +1,88 @@
+# Legacy AKS fixture: AAD Pod Identity, in-tree azure-disk provisioner,
+# extensions/v1beta1 Ingress, Docker Hub image, storage account key in a Secret.
+apiVersion: aadpodidentity.k8s.io/v1
+kind: AzureIdentity
+metadata:
+  name: payments-identity
+  namespace: payments
+spec:
+  type: 0
+  resourceID: /subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/payments
+  clientID: 11111111-1111-1111-1111-111111111111
+---
+apiVersion: aadpodidentity.k8s.io/v1
+kind: AzureIdentityBinding
+metadata:
+  name: payments-binding
+  namespace: payments
+spec:
+  azureIdentity: payments-identity
+  selector: payments
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: managed-premium-legacy
+provisioner: kubernetes.io/azure-disk
+parameters:
+  storageaccounttype: Premium_LRS
+  kind: Managed
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: payments-storage
+  namespace: payments
+type: Opaque
+stringData:
+  azurestorageaccountname: paymentsstore
+  azurestorageaccountkey: CANARY-AKS-ACCOUNTKEY-01
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: payments-config
+  namespace: payments
+data:
+  ServiceBus: Endpoint=sb://payments.servicebus.windows.net/;SharedAccessKeyName=app;SharedAccessKey=CANARY-AKS-SBKEY-01
+  BlobSas: https://paymentsstore.blob.core.windows.net/exports?sv=2022-11-02&sig=CANARY-AKS-SAS-01&se=2030-01-01
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: payments
+  namespace: payments
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: payments
+  template:
+    metadata:
+      labels:
+        app: payments
+        aadpodidbinding: payments
+    spec:
+      containers:
+        - name: payments
+          image: contoso/payments:5.0.3
+          env:
+            - name: AZURE_CLIENT_SECRET
+              value: CANARY-AKS-ENV-01
+---
+apiVersion: extensions/v1beta1
+kind: Ingress
+metadata:
+  name: payments
+  namespace: payments
+  annotations:
+    kubernetes.io/ingress.class: azure/application-gateway
+spec:
+  rules:
+    - host: pay.example.com
+      http:
+        paths:
+          - path: /
+            backend:
+              serviceName: payments
+              servicePort: 80
