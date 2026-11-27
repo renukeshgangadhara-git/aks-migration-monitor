@@ -45,8 +45,9 @@ aksmig serve --demo
 1. On the repository page: **Code → Codespaces → Create codespace on main**. Go is set up and `bin/aksmig` is built automatically.
 2. In the codespace terminal:
    ```bash
-   go test ./...                 # full test suite
-   ./bin/aksmig serve --demo     # simulated migration, no cluster needed
+   go build -o bin/aksmig ./cmd/aksmig   # only if bin/aksmig is missing
+   go test ./...                         # full test suite
+   ./bin/aksmig serve --demo             # simulated migration, no cluster needed
    ```
 3. Open the **`Codespaces: https://…/?token=…`** link it prints. Port 8484 stays private to your GitHub account; don't make it public.
 
